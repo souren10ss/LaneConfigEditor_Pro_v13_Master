@@ -1,0 +1,955 @@
+try:
+    from tkinterdnd2 import DND_FILES, TkinterDnD
+    DND_AVAILABLE=True
+except Exception:
+    DND_AVAILABLE=False
+# Lane Config Editor Pro v10 build1
+# Added:
+# - New grouped Toolbar layout
+# - Reset button in Toolbar
+# - Export Image with overlays
+# - Multi-step Redo
+# - Clear Zone / Clear Count / Delete Lane actions
+# - Improved right-click menu
+# - Safer redraw logic
+
+import tkinter as tk
+from tkinter import filedialog, messagebox, Menu
+from PIL import Image, ImageTk, ImageDraw
+import json
+import os
+import sys
+import subprocess
+
+
+class LaneEditor:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Lane Config Editor Pro v10")
+        self.root.geometry("1400x900")
+
+        # ------------------- DATA -------------------
+        self.original_image = None
+        self.tk_image = None
+        self.zoom_factor = 1.0
+        self.image_path = None
+
+        self.lanes = []
+        self.zone_points = []
+        self.count_line = []
+        self.guide_points = []
+        self.system_type = "single"
+
+        self.current_lane = None
+        self.current_mode = "lane"
+        self.dragging_point = None
+        self._drag_history_saved = False
+        self._selected_point = None
+        self._selected_lane = None
+
+        self.history = []
+        self.redo_history = []
+        self.max_history = 100
+
+        # ------------------- Toolbar -------------------
+        self.toolbar = tk.Frame(root, bd=1, relief="raised")
+        self.toolbar.pack(fill="x")
+
+        self.mode_buttons = {}
+        self.build_toolbar()
+
+        self.coord_label = tk.Label(root, text="Resolution: - | X: 0 | Y: 0", anchor="w")
+        self.coord_label.pack(side="bottom", fill="x")
+
+        self.ini_preview = tk.Text(root, width=42)
+        self.ini_preview.pack(side="right", fill="y")
+
+        # ------------------- Canvas -------------------
+        self.canvas = tk.Canvas(root, bg="black")
+        self.canvas.pack(fill="both", expand=True)
+
+        self.canvas.bind("<Button-1>", self.on_click)
+        self.canvas.bind("<B1-Motion>", self.on_drag)
+        self.canvas.bind("<ButtonRelease-1>", self.stop_drag)
+        self.canvas.bind("<MouseWheel>", self.zoom)
+        self.canvas.bind("<Motion>", self.show_mouse_position)
+        self.canvas.bind("<Button-3>", self.on_right_click)
+        self.canvas.bind("<Button-2>", self.on_right_click)
+
+        self.update_status("Ready")
+        self.update_ini_preview()
+
+    # ------------------- Toolbar -------------------
+    def build_toolbar(self):
+        for child in self.toolbar.winfo_children():
+            child.destroy()
+
+        file_box = self.toolbar_group("File")
+        self.tb_button(file_box, "Open Image", self.load_image)
+        self.tb_button(file_box, "Save", self.save_project)
+        self.tb_button(file_box, "Load", self.load_project)
+        self.tb_button(file_box, "Import INI", self.import_ini)
+
+        export_box = self.toolbar_group("Export")
+        self.tb_button(export_box, "Export INI", self.export_ini)
+        self.tb_button(export_box, "Export Image", self.export_image)
+
+        edit_box = self.toolbar_group("Edit")
+        self.tb_button(edit_box, "Undo", self.undo)
+        self.tb_button(edit_box, "Redo", self.redo)
+        self.tb_button(edit_box, "Reset", self.reset_project)
+
+        tools_box = self.toolbar_group("Tools")
+        self.tb_button(tools_box, "Add Lane", self.add_lane)
+        self.tb_button(tools_box, "Delete Lane", self.delete_current_lane)
+        self.tb_button(tools_box, "Clear Zone", self.clear_zone)
+        self.tb_button(tools_box, "Clear Count", self.clear_count)
+
+        mode_box = self.toolbar_group("Mode")
+        self.mode_buttons["lane"] = self.tb_button(mode_box, "Lane", lambda: self.set_mode("lane"))
+        self.mode_buttons["zone"] = self.tb_button(mode_box, "Zone", lambda: self.set_mode("zone"))
+        self.mode_buttons["count"] = self.tb_button(mode_box, "Count", lambda: self.set_mode("count"))
+
+        view_box = self.toolbar_group("View")
+        self.tb_button(view_box, "Fit", self.fit_to_window)
+        self.tb_button(view_box, "Toggle Type", self.toggle_system_type)
+
+        self.status = tk.Label(self.toolbar, text="Ready", anchor="e")
+        self.status.pack(side="right", padx=8)
+        self.update_mode_buttons()
+
+    def toolbar_group(self, title):
+        frame = tk.LabelFrame(self.toolbar, text=title, padx=4, pady=2)
+        frame.pack(side="left", padx=3, pady=2)
+        return frame
+
+    def tb_button(self, parent, text, command):
+        btn = tk.Button(parent, text=text, command=command, padx=6, pady=1)
+        btn.pack(side="left", padx=1)
+        return btn
+
+    def update_status(self, text):
+        if hasattr(self, "status"):
+            self.status.config(text=text)
+
+    def update_mode_buttons(self):
+        for mode, btn in self.mode_buttons.items():
+            if mode == self.current_mode:
+                btn.config(relief="sunken")
+            else:
+                btn.config(relief="raised")
+
+    # ------------------- Mode -------------------
+    def set_mode(self, mode):
+        self.current_mode = mode
+        self.dragging_point = None
+        self._drag_history_saved = False
+        self.update_mode_buttons()
+        self.update_status(f"Mode: {mode.title()}")
+
+    # ------------------- State / History -------------------
+    def snapshot(self):
+        return json.loads(json.dumps({
+            "lanes": self.lanes,
+            "zone": self.zone_points,
+            "count": self.count_line
+        }))
+
+    def restore_snapshot(self, state):
+        self.lanes = state.get("lanes", [])
+        self.zone_points = state.get("zone", [])
+        self.count_line = state.get("count", [])
+        self.current_lane = self.lanes[-1] if self.lanes else None
+        self.dragging_point = None
+        self._drag_history_saved = False
+        self.redraw()
+        self.update_ini_preview()
+
+    def save_history(self, clear_redo=True):
+        self.history.append(self.snapshot())
+        if len(self.history) > self.max_history:
+            self.history.pop(0)
+        if clear_redo:
+            self.redo_history.clear()
+
+    def undo(self):
+        if not self.history:
+            self.update_status("Nothing to undo")
+            return
+        self.redo_history.append(self.snapshot())
+        state = self.history.pop()
+        self.restore_snapshot(state)
+        self.update_status("Undo")
+
+    def redo(self):
+        if not self.redo_history:
+            self.update_status("Nothing to redo")
+            return
+        self.history.append(self.snapshot())
+        state = self.redo_history.pop()
+        self.restore_snapshot(state)
+        self.update_status("Redo")
+
+    # ------------------- Load / Render -------------------
+    def load_image(self):
+        fp = filedialog.askopenfilename(
+            filetypes=[("Image Files", "*.png *.jpg *.jpeg *.bmp")]
+        )
+        if not fp:
+            return
+
+        try:
+            self.original_image = Image.open(fp).convert("RGB")
+        except Exception as exc:
+            messagebox.showerror("Error", f"Could not open image:\n{exc}")
+            return
+
+        self.image_path = fp
+        self.zoom_factor = 1.0
+
+        w = self.original_image.width
+        h = self.original_image.height
+
+        self.guide_points = [
+            [w // 2, 0],
+            [w, h // 2],
+            [w // 2, h],
+            [0, h // 2]
+        ]
+
+        self.zone_points = []
+        self.count_line = []
+        self.lanes = []
+        self.current_lane = None
+        self.history.clear()
+        self.redo_history.clear()
+
+        self.fit_to_window()
+        self.update_status("Image loaded")
+
+    def render_image(self):
+        if self.original_image is None:
+            return
+
+        w = max(1, int(self.original_image.width * self.zoom_factor))
+        h = max(1, int(self.original_image.height * self.zoom_factor))
+        img = self.original_image.resize((w, h), Image.LANCZOS)
+        self.tk_image = ImageTk.PhotoImage(img)
+
+        self.canvas.delete("bg")
+        self.canvas.create_image(0, 0, image=self.tk_image, anchor="nw", tags="bg")
+        self.canvas.tag_lower("bg")
+        self.canvas.config(scrollregion=(0, 0, w, h))
+
+        self.redraw()
+        self.update_ini_preview()
+
+    def fit_to_window(self):
+        if self.original_image is None:
+            self.update_status("Open an image first")
+            return
+
+        self.root.update_idletasks()
+        cw = max(1, self.canvas.winfo_width())
+        ch = max(1, self.canvas.winfo_height())
+        self.zoom_factor = min(cw / self.original_image.width, ch / self.original_image.height)
+        self.zoom_factor = max(0.05, min(10.0, self.zoom_factor))
+        self.render_image()
+        self.update_status("Fit to window")
+
+
+    def toggle_system_type(self):
+        self.system_type = "double" if self.system_type == "single" else "single"
+        self.update_status(f"System type: {self.system_type}")
+        self.update_ini_preview()
+        self.redraw()
+
+    def zoom(self, event):
+        if self.original_image is None:
+            return
+
+        factor = 1.1 if event.delta > 0 else 0.9
+        self.zoom_factor *= factor
+        self.zoom_factor = max(0.1, min(10.0, self.zoom_factor))
+        self.render_image()
+
+    def img_to_canvas(self, p):
+        return [p[0] * self.zoom_factor, p[1] * self.zoom_factor]
+
+    def canvas_to_img(self, x, y):
+        if self.zoom_factor == 0:
+            return [0, 0]
+        return [x / self.zoom_factor, y / self.zoom_factor]
+
+    def clamp_to_image(self, x, y):
+        if self.original_image is None:
+            return x, y
+        x = max(0, min(x, self.original_image.width))
+        y = max(0, min(y, self.original_image.height))
+        return x, y
+
+    # ------------------- Lanes -------------------
+    def add_lane(self, record_history=True):
+        if record_history:
+            self.save_history()
+
+        lane = {"name": f"Lane {len(self.lanes) + 1}", "p1": None, "p2": None}
+        self.lanes.append(lane)
+        self.current_lane = lane
+        self.redraw()
+        self.update_ini_preview()
+        self.update_status(f"Added {lane['name']}")
+        return lane
+
+    def delete_current_lane(self):
+        if not self.lanes:
+            self.update_status("No lane to delete")
+            return
+
+        target = self.current_lane if self.current_lane in self.lanes else self.lanes[-1]
+        self.delete_lane(target)
+
+    def delete_lane(self, lane):
+        if lane not in self.lanes:
+            return
+
+        self.save_history()
+        lane_name = lane.get("name", "Lane")
+        self.lanes.remove(lane)
+        self.current_lane = self.lanes[-1] if self.lanes else None
+        self.renumber_lanes()
+        self.redraw()
+        self.update_ini_preview()
+        self.update_status(f"Deleted {lane_name}")
+
+    def renumber_lanes(self):
+        for i, lane in enumerate(self.lanes, start=1):
+            if not lane.get("name") or lane["name"].startswith("Lane "):
+                lane["name"] = f"Lane {i}"
+
+    def clear_zone(self):
+        if not self.zone_points:
+            self.update_status("Zone is already empty")
+            return
+
+        self.save_history()
+        self.zone_points = []
+        self.redraw()
+        self.update_ini_preview()
+        self.update_status("Zone cleared")
+
+    def clear_count(self):
+        if not self.count_line:
+            self.update_status("Count line is already empty")
+            return
+
+        self.save_history()
+        self.count_line = []
+        self.redraw()
+        self.update_ini_preview()
+        self.update_status("Count cleared")
+
+    def reset_project(self):
+        self.system_type = "single"
+        if not self.lanes and not self.zone_points and not self.count_line:
+            self.update_status("Project is already empty")
+            return
+        if not messagebox.askyesno("Reset", "Clear all lanes, zone, and history?"):
+            return
+        self.lanes = []
+        self.zone_points = []
+        self.count_line = []
+        self.current_lane = None
+        self.history.clear()
+        self.redo_history.clear()
+        self.dragging_point = None
+        self._drag_history_saved = False
+        self._selected_point = None
+        self._selected_lane = None
+        self.redraw()
+        self.update_ini_preview()
+        self.update_status("Project reset")
+    # ------------------- Click / Drag -------------------
+    def on_click(self, event):
+        if self.dragging_point: return
+        if self.original_image is None:
+            self.update_status("Open an image first")
+            return
+
+        x, y = self.canvas_to_img(event.x, event.y)
+        x, y = self.clamp_to_image(x, y)
+
+        self.save_history()
+
+        if self.current_mode == "lane":
+            if self.current_lane is None or (self.current_lane["p1"] is not None and self.current_lane["p2"] is not None):
+                self.add_lane(record_history=False)
+
+            if self.current_lane["p1"] is None:
+                self.current_lane["p1"] = [x, y]
+                self.update_status("Lane point 1 set")
+            elif self.current_lane["p2"] is None:
+                self.current_lane["p2"] = [x, y]
+                self.update_status("Lane point 2 set")
+
+        elif self.current_mode == "zone":
+            if len(self.zone_points) < 5:
+                self.zone_points.append([x, y])
+                self.update_status(f"Zone point {len(self.zone_points)} set")
+            else:
+                self.history.pop()
+                self.update_status("Zone already has 5 points")
+
+        elif self.current_mode == "count":
+            if len(self.count_line) < 2:
+                self.count_line.append([x, y])
+                self.update_status(f"Count point {len(self.count_line)} set")
+            else:
+                self.history.pop()
+                self.update_status("Count line already has 2 points")
+
+        self.redraw()
+        self.update_ini_preview()
+
+    def find_point(self, x, y, radius=15):
+        pts = []
+        for lane in self.lanes:
+            pts.extend([lane.get("p1"), lane.get("p2")])
+        pts.extend(self.zone_points)
+        pts.extend(self.count_line)
+
+        for p in pts:
+            if p and abs(p[0] - x) < radius and abs(p[1] - y) < radius:
+                return p
+        return None
+
+    def get_lane_for_point(self, point):
+        for lane in self.lanes:
+            if lane.get("p1") is point or lane.get("p2") is point:
+                return lane
+        return None
+
+    def find_lane_near(self, x, y, tolerance=12):
+        best_lane = None
+        best_distance = None
+
+        for lane in self.lanes:
+            p1 = lane.get("p1")
+            p2 = lane.get("p2")
+            if not p1 or not p2:
+                continue
+
+            dist = self.point_to_segment_distance(x, y, p1[0], p1[1], p2[0], p2[1])
+            if dist <= tolerance and (best_distance is None or dist < best_distance):
+                best_distance = dist
+                best_lane = lane
+
+        return best_lane
+
+    @staticmethod
+    def point_to_segment_distance(px, py, x1, y1, x2, y2):
+        dx = x2 - x1
+        dy = y2 - y1
+        if dx == 0 and dy == 0:
+            return ((px - x1) ** 2 + (py - y1) ** 2) ** 0.5
+
+        t = ((px - x1) * dx + (py - y1) * dy) / float(dx * dx + dy * dy)
+        t = max(0, min(1, t))
+        proj_x = x1 + t * dx
+        proj_y = y1 + t * dy
+        return ((px - proj_x) ** 2 + (py - proj_y) ** 2) ** 0.5
+
+    def on_drag(self, event):
+        if self.original_image is None:
+            return
+
+        x, y = self.canvas_to_img(event.x, event.y)
+        x, y = self.clamp_to_image(x, y)
+
+        if self.dragging_point is None:
+            self.dragging_point = self.find_point(x, y)
+
+        if self.dragging_point:
+            if not self._drag_history_saved:
+                self.save_history()
+                self._drag_history_saved = True
+
+            self.dragging_point[0] = x
+            self.dragging_point[1] = y
+            self.redraw()
+            self.update_ini_preview()
+            self.update_status(f"Dragging: {int(x)}, {int(y)}")
+
+    def stop_drag(self, event):
+        self.dragging_point = None
+        self._drag_history_saved = False
+
+    # ------------------- Redraw -------------------
+    def redraw(self):
+        self.canvas.delete("overlay")
+
+        # Lanes
+        for i, lane in enumerate(self.lanes, start=1):
+            p1 = lane.get("p1")
+            p2 = lane.get("p2")
+
+            if p1:
+                c = self.img_to_canvas(p1)
+                self.canvas.create_oval(c[0] - 5, c[1] - 5, c[0] + 5, c[1] + 5, fill="white", tags="overlay")
+
+            if p2:
+                c = self.img_to_canvas(p2)
+                self.canvas.create_oval(c[0] - 5, c[1] - 5, c[0] + 5, c[1] + 5, fill="white", tags="overlay")
+
+            if p1 and p2:
+                a = self.img_to_canvas(p1)
+                b = self.img_to_canvas(p2)
+                self.canvas.create_line(a[0], a[1], b[0], b[1], fill="white", width=3, tags="overlay")
+                self.canvas.create_text(
+                    (a[0] + b[0]) / 2,
+                    (a[1] + b[1]) / 2,
+                    text=str(i),
+                    fill="yellow",
+                    font=("Arial", 12, "bold"),
+                    tags="overlay"
+                )
+
+        # Guide Points
+        for p in self.guide_points:
+            c = self.img_to_canvas(p)
+            self.canvas.create_oval(c[0] - 3, c[1] - 3, c[0] + 3, c[1] + 3, fill="orange", tags="overlay")
+
+        # Zone
+        if self.zone_points:
+            pts = []
+            for p in self.zone_points:
+                c = self.img_to_canvas(p)
+                pts.extend([c[0], c[1]])
+                self.canvas.create_oval(c[0] - 5, c[1] - 5, c[0] + 5, c[1] + 5, fill="white", tags="overlay")
+
+            if len(self.zone_points) >= 3:
+                self.canvas.create_line(*pts, fill="white", width=2, tags="overlay")
+
+            if len(self.zone_points) >= 4:
+                self.canvas.create_polygon(pts, outline="white", fill="", width=2, tags="overlay")
+
+        # Count Line
+        for p in self.count_line:
+            c = self.img_to_canvas(p)
+            self.canvas.create_oval(c[0] - 5, c[1] - 5, c[0] + 5, c[1] + 5, fill="yellow", tags="overlay")
+
+        if len(self.count_line) == 2:
+            p1 = self.img_to_canvas(self.count_line[0])
+            p2 = self.img_to_canvas(self.count_line[1])
+            self.canvas.create_line(p1[0], p1[1], p2[0], p2[1], fill="yellow", width=3, tags="overlay")
+
+    # ------------------- Save / Load -------------------
+    def save_project(self):
+        fp = filedialog.asksaveasfilename(
+            defaultextension=".json",
+            filetypes=[("JSON Files", "*.json")]
+        )
+        if not fp:
+            return
+
+        data = {
+            "lanes": self.lanes,
+            "zone_points": self.zone_points,
+            "count_line": self.count_line,
+            "image_path": self.image_path
+        }
+
+        try:
+            with open(fp, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=4)
+        except Exception as exc:
+            messagebox.showerror("Error", f"Could not save project:\n{exc}")
+            return
+
+        messagebox.showinfo("Success", "Project saved successfully.")
+        self.update_status("Project saved")
+
+    def load_project(self):
+        fp = filedialog.askopenfilename(
+            filetypes=[("JSON Files", "*.json")]
+        )
+        if not fp:
+            return
+
+        try:
+            with open(fp, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception as exc:
+            messagebox.showerror("Error", f"Could not load project:\n{exc}")
+            return
+
+        self.save_history()
+
+        self.lanes = data.get("lanes", [])
+        self.zone_points = data.get("zone_points", [])
+        self.count_line = data.get("count_line", [])
+        self.current_lane = self.lanes[-1] if self.lanes else None
+
+        self.redraw()
+        self.update_ini_preview()
+        messagebox.showinfo("Success", "Project loaded successfully.")
+        self.update_status("Project loaded")
+
+    # ------------------- Export INI -------------------
+    def build_ini_text(self):
+        s = f"[SYSTEM]\ntype={self.system_type}\n\n"
+        s += "[LANES]\n"
+        s += f"count = {len([lane for lane in self.lanes if lane.get('p1') and lane.get('p2')])}\n\n"
+
+        written_index = 1
+        for lane in self.lanes:
+            if lane.get("p1") is None or lane.get("p2") is None:
+                continue
+
+            s += f"[lane_{written_index}]\n"
+            s += f"name = {lane.get('name', f'Lane {written_index}')}\n"
+            s += f"point1_x = {int(lane['p1'][0])}\n"
+            s += f"point1_y = {int(lane['p1'][1])}\n"
+            s += f"point2_x = {int(lane['p2'][0])}\n"
+            s += f"point2_y = {int(lane['p2'][1])}\n\n"
+            written_index += 1
+
+        if len(self.zone_points) >= 4:
+            zone_str = ";".join(f"{int(p[0])},{int(p[1])}" for p in self.zone_points)
+            s += "[ZONE]\n"
+            s += "# OCR zone (best plate visibility area)\n"
+            s += f"points = {zone_str}\n\n"
+
+        if len(self.count_line) == 2:
+            p1, p2 = self.count_line
+            s += "[COUNT_LINE]\n"
+            s += f"point1_x = {int(p1[0])}\n"
+            s += f"point1_y = {int(p1[1])}\n"
+            s += f"point2_x = {int(p2[0])}\n"
+            s += f"point2_y = {int(p2[1])}\n"
+            s += "direction = forward\n\n"
+
+        s += "[TRACKING]\n"
+        s += "# seconds to wait before finalizing a disappeared track\n"
+        s += "max_missing_seconds = 1.5\n\n"
+
+        s += "[OCR]\n"
+        s += "# how often to attempt OCR while inside zone (in frames)\n"
+        s += "attempt_every_n_frames = 2\n\n"
+        s += "# maximum OCR attempts per vehicle\n"
+        s += "max_attempts_per_vehicle = 6\n"
+
+        return s
+
+    def export_ini(self):
+        fp = filedialog.asksaveasfilename(
+            defaultextension=".ini",
+            filetypes=[("INI Files", "*.ini")]
+        )
+        if not fp:
+            return
+
+        try:
+            with open(fp, "w", encoding="utf-8") as f:
+                f.write(self.build_ini_text())
+        except Exception as exc:
+            messagebox.showerror("Error", f"Could not export INI:\n{exc}")
+            return
+
+        messagebox.showinfo("Success", "فایل کانفیگ با موفقیت تولید شد")
+        self.update_status("INI exported")
+        self.open_file_if_possible(fp)
+
+    def update_ini_preview(self):
+        if not hasattr(self, "ini_preview"):
+            return
+        self.ini_preview.delete("1.0", "end")
+        self.ini_preview.insert("1.0", self.build_ini_text())
+
+    # ------------------- Import INI -------------------
+    def import_ini(self):
+        fp = filedialog.askopenfilename(filetypes=[("INI Files", "*.ini")])
+        if not fp:
+            return
+
+        try:
+            with open(fp, "r", encoding="utf-8") as f:
+                lines = [x.strip() for x in f.readlines()]
+        except Exception as exc:
+            messagebox.showerror("Error", f"Could not import INI:\n{exc}")
+            return
+
+        self.save_history()
+
+        lanes = []
+        zone_points = []
+        count_line = []
+        current = ""
+        lane_data = {}
+        count_tmp = {}
+
+        for line in lines:
+            if not line or line.startswith(";") or line.startswith("#"):
+                continue
+
+            if line.startswith("[") and line.endswith("]"):
+                current = line.lower()
+                if current.startswith("[lane_"):
+                    lane_data[current] = {}
+                continue
+
+            if "=" not in line:
+                continue
+
+            key, value = [x.strip() for x in line.split("=", 1)]
+
+            if current.startswith("[lane_"):
+                lane_data[current][key] = value
+
+            elif current == "[zone]" and key == "points":
+                pts = []
+                for p in value.split(";"):
+                    if not p.strip():
+                        continue
+                    x, y = p.split(",")
+                    pts.append([float(x), float(y)])
+                zone_points = pts
+
+            elif current == "[count_line]":
+                count_tmp[key] = value
+
+        for sec in sorted(lane_data.keys()):
+            d = lane_data[sec]
+            try:
+                lane = {
+                    "name": d.get("name", sec.strip("[]")),
+                    "p1": [float(d["point1_x"]), float(d["point1_y"])],
+                    "p2": [float(d["point2_x"]), float(d["point2_y"])]
+                }
+                lanes.append(lane)
+            except Exception:
+                pass
+
+        try:
+            count_line = [
+                [float(count_tmp["point1_x"]), float(count_tmp["point1_y"])],
+                [float(count_tmp["point2_x"]), float(count_tmp["point2_y"])]
+            ]
+        except Exception:
+            count_line = []
+
+        self.lanes = lanes
+        self.zone_points = zone_points
+        self.count_line = count_line
+        self.current_lane = self.lanes[-1] if self.lanes else None
+
+        self.redraw()
+        self.update_ini_preview()
+        self.update_status("INI imported")
+
+    # ------------------- Export Image -------------------
+    def export_image(self):
+        if self.original_image is None:
+            messagebox.showwarning("No image", "Open an image first.")
+            return
+
+        fp = filedialog.asksaveasfilename(
+            defaultextension=".png",
+            filetypes=[("PNG Image", "*.png"), ("JPEG Image", "*.jpg *.jpeg")]
+        )
+        if not fp:
+            return
+
+        try:
+            img = self.render_export_image()
+            img.save(fp)
+        except Exception as exc:
+            messagebox.showerror("Error", f"Could not export image:\n{exc}")
+            return
+
+        messagebox.showinfo("Success", "Image exported successfully.")
+        self.update_status("Image exported")
+        self.open_file_if_possible(fp)
+
+    def render_export_image(self):
+        img = self.original_image.copy().convert("RGB")
+        draw = ImageDraw.Draw(img)
+
+        w, h = img.size
+        line_w = max(2, int(min(w, h) * 0.004))
+        point_r = max(5, int(min(w, h) * 0.008))
+
+        def point(p, fill):
+            x, y = int(p[0]), int(p[1])
+            draw.ellipse((x - point_r, y - point_r, x + point_r, y + point_r), fill=fill, outline="black")
+
+        # Lanes
+        for i, lane in enumerate(self.lanes, start=1):
+            p1 = lane.get("p1")
+            p2 = lane.get("p2")
+            if p1:
+                point(p1, "white")
+            if p2:
+                point(p2, "white")
+            if p1 and p2:
+                draw.line((p1[0], p1[1], p2[0], p2[1]), fill="white", width=line_w)
+                mx = int((p1[0] + p2[0]) / 2)
+                my = int((p1[1] + p2[1]) / 2)
+                draw.text((mx + 2, my + 2), str(i), fill="black")
+                draw.text((mx, my), str(i), fill="yellow")
+
+        # Guide points
+        for p in self.guide_points:
+            point(p, "cyan")
+
+        # Zone
+        if self.zone_points:
+            for p in self.zone_points:
+                point(p, "white")
+            if len(self.zone_points) >= 3:
+                zone_tuple = [(p[0], p[1]) for p in self.zone_points]
+                if len(self.zone_points) >= 4:
+                    draw.polygon(zone_tuple, outline="white")
+                draw.line(zone_tuple + [zone_tuple[0]], fill="white", width=line_w)
+
+        # Count line
+        for p in self.count_line:
+            point(p, "yellow")
+        if len(self.count_line) == 2:
+            p1, p2 = self.count_line
+            draw.line((p1[0], p1[1], p2[0], p2[1]), fill="yellow", width=line_w)
+
+        return img
+
+    # ------------------- Right Click Menu -------------------
+    def on_right_click(self, event):
+        if self.original_image is None:
+            return
+
+        x, y = self.canvas_to_img(event.x, event.y)
+        x, y = self.clamp_to_image(x, y)
+
+        point = self.find_point(x, y)
+        lane = self.get_lane_for_point(point) if point else self.find_lane_near(x, y)
+
+        self._selected_point = point
+        self._selected_lane = lane
+        self._context_xy = [x, y]
+
+        menu = Menu(self.root, tearoff=0)
+        menu.add_command(label=f"Coordinates: {int(x)}, {int(y)}", state="disabled")
+        menu.add_separator()
+
+        if point:
+            menu.add_command(label="Copy Coordinates", command=self.copy_selected_point)
+            menu.add_command(label="Delete Point", command=self.delete_selected_point)
+
+        if lane:
+            if point:
+                menu.add_separator()
+            menu.add_command(label="Set as Current Lane", command=lambda: self.set_current_lane(lane))
+            menu.add_command(label="Delete This Lane", command=lambda: self.delete_lane(lane))
+
+        if point or lane:
+            menu.add_separator()
+
+        menu.add_command(label="Add Lane", command=self.add_lane)
+        menu.add_command(label="Clear Zone", command=self.clear_zone)
+        menu.add_command(label="Clear Count", command=self.clear_count)
+        menu.add_separator()
+        menu.add_command(label="Undo", command=self.undo)
+        menu.add_command(label="Redo", command=self.redo)
+        menu.add_separator()
+        menu.add_command(label="Reset Project", command=self.reset_project)
+        menu.add_command(label="Export Image", command=self.export_image)
+
+        menu.post(event.x_root, event.y_root)
+
+    def set_current_lane(self, lane):
+        if lane in self.lanes:
+            self.current_lane = lane
+            self.current_mode = "lane"
+            self.update_mode_buttons()
+            self.update_status(f"Current lane: {lane.get('name', 'Lane')}")
+
+    def delete_selected_point(self):
+        if self._selected_point is None:
+            return
+
+        self.save_history()
+        p = self._selected_point
+
+        for lane in self.lanes:
+            if lane.get("p1") is p:
+                lane["p1"] = None
+            if lane.get("p2") is p:
+                lane["p2"] = None
+
+        self.zone_points = [z for z in self.zone_points if z is not p]
+        self.count_line = [c for c in self.count_line if c is not p]
+
+        self._selected_point = None
+        self.redraw()
+        self.update_ini_preview()
+        self.update_status("Point deleted")
+
+    def copy_selected_point(self):
+        p = self._selected_point
+        if p is None and hasattr(self, "_context_xy"):
+            p = self._context_xy
+
+        if p is None:
+            return
+
+        self.root.clipboard_clear()
+        self.root.clipboard_append(f"{int(p[0])},{int(p[1])}")
+        self.update_status("Coordinates copied")
+
+
+    def on_drop(self, event):
+        fp = event.data.strip().strip("{}")
+        if not fp:
+            return
+        try:
+            self.original_image = Image.open(fp).convert("RGB")
+            self.image_path = fp
+            self.zoom_factor = 1.0
+            w,h=self.original_image.size
+            self.guide_points=[[w//2,0],[w,h//2],[w//2,h],[0,h//2]]
+            self.fit_to_window()
+        except Exception:
+            pass
+
+    # ------------------- Utilities -------------------
+    def show_mouse_position(self, event):
+        if self.original_image is None:
+            return
+
+        x, y = self.canvas_to_img(event.x, event.y)
+        x, y = self.clamp_to_image(x, y)
+        self.coord_label.config(
+            text=f"Resolution: {self.original_image.width}x{self.original_image.height} | X: {int(x)} | Y: {int(y)}"
+        )
+
+    def open_file_if_possible(self, fp):
+        try:
+            if hasattr(os, "startfile"):
+                os.startfile(fp)
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", fp])
+            else:
+                subprocess.Popen(["xdg-open", fp])
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    root = TkinterDnD.Tk() if DND_AVAILABLE else tk.Tk()
+    app = LaneEditor(root)
+    try:
+        if DND_AVAILABLE:
+            app.canvas.drop_target_register(DND_FILES)
+            app.canvas.dnd_bind("<<Drop>>", app.on_drop)
+    except Exception:
+        pass
+    root.mainloop()
